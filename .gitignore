@@ -1,0 +1,43 @@
+# Build outputs & CMake artifacts
+build*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+
+# Release packaging & compiled binaries
+dist/
+*.asi
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.o
+*.a
+*.zip
+
+# Logs & runtime dumps
+*.log
+*.dmp
+
+# IDE & Editor files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+*.filters
+*.swp
+*~
+Thumbs.db
+.DS_Store
