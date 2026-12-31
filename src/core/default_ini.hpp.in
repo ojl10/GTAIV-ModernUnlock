@@ -1,0 +1,8 @@
+#pragma once
+
+// Generated from config/GTAIV.ModernUnlock.ini by CMake. Do not edit.
+namespace ModernUnlock {
+
+inline constexpr char kDefaultIni[] = R"MUINI(@MODERNUNLOCK_DEFAULT_INI@)MUINI";
+
+} // namespace ModernUnlock

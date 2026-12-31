@@ -3,6 +3,7 @@
 #include "core/crash_handler.hpp"
 #include "core/hook.hpp"
 #include "core/logger.hpp"
+#include "core/paths.hpp"
 #include "core/pattern.hpp"
 #include "game/game_vars.hpp"
 
@@ -12,6 +13,9 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+// The code pattern of the loading screen Sleep comes from FusionFix's loadingdelays.ixx
+// (GPL-3.0), Copyright (c) ThirteenAG and contributors.
 
 namespace ModernUnlock {
 
@@ -35,34 +39,6 @@ uint8_t g_cmdWinOrigBytes[7]{};
 
 constexpr DWORD kWindowBorderMask =
     WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
-
-std::wstring GetModulePathWide(HMODULE mod) {
-    std::wstring buf(1024, L'\0');
-    while (true) {
-        DWORD len = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
-        if (len == 0) {
-            return {};
-        }
-        if (len < buf.size() - 1) {
-            buf.resize(len);
-            return buf;
-        }
-        if (buf.size() >= 32768) {
-            buf.resize(len);
-            return buf;
-        }
-        buf.resize(buf.size() * 2);
-    }
-}
-
-std::string WideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) return {};
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
-    return out;
-}
 
 void WINAPI HookedSleep(DWORD dwMilliseconds) {
     auto& gv = GetGameVars();
@@ -132,8 +108,8 @@ HWND WINAPI HookedCreateWindowExA(DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lp
 }
 
 void LogExecutableInfo() {
-    const std::wstring exePath = GetModulePathWide(nullptr);
-    const std::string exePathUtf8 = WideToUtf8(exePath);
+    const std::wstring exePath = Paths::ModulePath(nullptr);
+    const std::string exePathUtf8 = Paths::ToUtf8(exePath);
 
     DWORD dummy = 0;
     DWORD infoSize = exePath.empty() ? 0 : GetFileVersionInfoSizeW(exePath.c_str(), &dummy);
@@ -264,18 +240,10 @@ void RunDependencyChecks() {
     }
 
     // Check for conflicting legacy ASI loaders / wrappers in game folder
-    std::wstring exeDir = GetModulePathWide(nullptr);
-    size_t slash = exeDir.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) {
-        exeDir.resize(slash + 1);
-    } else {
-        exeDir.clear();
-    }
+    const std::wstring exeDir = Paths::ExeFolder();
 
     auto localExists = [&](const wchar_t* name) {
-        if (exeDir.empty()) return false;
-        std::wstring full = exeDir + name;
-        return GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES;
+        return !exeDir.empty() && Paths::Exists(exeDir + name);
     };
 
     if (localExists(L"dsound.dll")) {

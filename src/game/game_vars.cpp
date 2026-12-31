@@ -4,6 +4,9 @@
 
 #include <type_traits>
 
+// The code patterns that find these engine variables and functions come from FusionFix's comvars.ixx
+// (GPL-3.0), Copyright (c) ThirteenAG and contributors.
+
 namespace ModernUnlock {
 
 namespace {
@@ -17,8 +20,10 @@ GameVars& GetGameVars() {
 bool GameVars::ResolveAll() {
     LOG_INFO("Scanning GTAIV.exe for Complete Edition engine globals...");
     int resolved = 0;
+    int wanted = 0;
 
     auto resolvePtr = [&](const char* name, const char* pat, intptr_t dispOffset, auto*& outPtr) {
+        ++wanted;
         size_t hitCount = 0;
         uintptr_t addr = Pattern::FindUnique(pat, 0, &hitCount);
         if (addr) {
@@ -34,6 +39,7 @@ bool GameVars::ResolveAll() {
     };
 
     auto resolveCall = [&](const char* name, const char* pat, intptr_t callOffset, auto*& outFn) {
+        ++wanted;
         size_t hitCount = 0;
         uintptr_t addr = Pattern::FindUnique(pat, 0, &hitCount);
         if (addr) {
@@ -60,6 +66,8 @@ bool GameVars::ResolveAll() {
     // Timing pointers
     resolvePtr("CTimer::fTimeStep",
                "F3 0F 10 05 ? ? ? ? F3 0F 59 05 ? ? ? ? 8B 43 20 53", 4, pTimeStep);
+    resolvePtr("CTimer::fCamTimeStep",
+               "F3 0F 11 0D ? ? ? ? 74 ? 80 3D", 4, pCamTimeStep);
     resolvePtr("CTimer::m_snTimeInMilliseconds",
                "A1 ? ? ? ? A3 ? ? ? ? EB 3A", 1, pTimeInMs);
     resolvePtr("CTimer::m_frameCount",
@@ -72,6 +80,10 @@ bool GameVars::ResolveAll() {
                "80 3D ? ? ? ? ? 53 56 8A FA", 2, pLoadscreenShown);
     resolvePtr("CCutsceneManager::ms_State",
                "83 3D ? ? ? ? ? 75 ? 83 F8 ? 75 ? F3 0F 10 05 ? ? ? ? EB", 2, pCutsceneState);
+
+    // Script threads
+    resolvePtr("rage::scrThread::sm_Threads",
+               "8B 15 ? ? ? ? 5E 85 D2 74 ? 8B 03", 2, pScriptThreads);
 
     // Physics pointers & calls
     resolvePtr("CWorld::ms_listProcessControlPtrs",
@@ -93,7 +105,7 @@ bool GameVars::ResolveAll() {
     resolveCall("CPhysics::PostSimUpdate",
                 "E8 ? ? ? ? F3 0F 10 4C 24 ? 46", 0, fnPostSimUpdate);
 
-    LOG_INFO("Resolved %d/18 engine symbols.", resolved);
+    LOG_INFO("Resolved %d/%d engine symbols.", resolved, wanted);
     return resolved > 0;
 }
 

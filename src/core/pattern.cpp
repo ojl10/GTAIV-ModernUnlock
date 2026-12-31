@@ -11,6 +11,7 @@ namespace ModernUnlock {
 namespace {
 
 std::mutex g_writeMutex;
+uintptr_t g_testImageBase = 0;
 
 struct PatternByte {
     uint8_t value;
@@ -169,11 +170,19 @@ void ScanRangeInto(uintptr_t start, size_t size, const std::vector<PatternByte>&
 
 } // namespace
 
+uintptr_t Pattern::ImageBase() {
+    return g_testImageBase ? g_testImageBase : reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+}
+
+void Pattern::SetImageBaseForTesting(uintptr_t base) {
+    g_testImageBase = base;
+}
+
 uintptr_t Pattern::Find(const char* pattern, intptr_t offset) {
     auto pat = ParsePattern(pattern);
     if (pat.empty()) return 0;
 
-    auto ranges = GetExecutableRanges(GetModuleHandleW(nullptr));
+    auto ranges = GetExecutableRanges(reinterpret_cast<HMODULE>(ImageBase()));
     std::vector<uintptr_t> hits;
     for (const auto& r : ranges) {
         ScanRangeInto(r.start, r.size, pat, hits, true);
@@ -200,7 +209,7 @@ std::vector<uintptr_t> Pattern::FindAll(const char* pattern) {
     auto pat = ParsePattern(pattern);
     if (pat.empty()) return hits;
 
-    auto ranges = GetExecutableRanges(GetModuleHandleW(nullptr));
+    auto ranges = GetExecutableRanges(reinterpret_cast<HMODULE>(ImageBase()));
     for (const auto& r : ranges) {
         ScanRangeInto(r.start, r.size, pat, hits, false);
     }

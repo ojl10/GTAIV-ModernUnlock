@@ -16,25 +16,37 @@ struct XmmReg {
 };
 
 // Matches the exact stack layout pushed by MidHook's x86 stub:
-//   pushfd -> pushad -> sub esp, 64 -> movdqu xmm0..xmm3
+//   pushfd -> pushad -> sub esp, 128 -> movdqu xmm0..xmm7
 struct HookContext {
     XmmReg xmm0;     // +0x00
     XmmReg xmm1;     // +0x10
     XmmReg xmm2;     // +0x20
     XmmReg xmm3;     // +0x30
-    uint32_t edi;    // +0x40
-    uint32_t esi;    // +0x44
-    uint32_t ebp;    // +0x48
-    uint32_t esp;    // +0x4C (snapshot; popad skips esp)
-    uint32_t ebx;    // +0x50
-    uint32_t edx;    // +0x54
-    uint32_t ecx;    // +0x58
-    uint32_t eax;    // +0x5C
-    uint32_t eflags; // +0x60
+    XmmReg xmm4;     // +0x40
+    XmmReg xmm5;     // +0x50
+    XmmReg xmm6;     // +0x60
+    XmmReg xmm7;     // +0x70
+    uint32_t edi;    // +0x80
+    uint32_t esi;    // +0x84
+    uint32_t ebp;    // +0x88
+    uint32_t esp;    // +0x8C (as pushad saw it, after pushfd; popad ignores it)
+    uint32_t ebx;    // +0x90
+    uint32_t edx;    // +0x94
+    uint32_t ecx;    // +0x98
+    uint32_t eax;    // +0x9C
+    uint32_t eflags; // +0xA0
+
+    // ESP as the hooked instruction would see it.
+    uintptr_t OriginalEsp() const { return static_cast<uintptr_t>(esp) + 4; }
+
+    template <typename T>
+    T& Stack(size_t offset) const {
+        return *reinterpret_cast<T*>(OriginalEsp() + offset);
+    }
 };
 #pragma pack(pop)
 
-static_assert(sizeof(HookContext) == 0x64, "HookContext must be 0x64 bytes on x86");
+static_assert(sizeof(HookContext) == 0xA4, "HookContext must be 0xA4 bytes on x86");
 
 using MidHookCallback = void(__cdecl*)(HookContext* ctx, void* userData);
 
@@ -65,7 +77,7 @@ private:
     bool m_installed = false;
 };
 
-// Exact-boundary x86 mid-function hook preserving GPRs, EFLAGS, and XMM0..XMM3.
+// Exact-boundary x86 mid-function hook preserving GPRs, EFLAGS, and XMM0..XMM7.
 class MidHook {
 public:
     MidHook() = default;

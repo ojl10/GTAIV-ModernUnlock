@@ -398,7 +398,7 @@ bool MidHook::Install(uintptr_t target, MidHookCallback callback, size_t stolenB
     std::memcpy(m_originalBytes, reinterpret_cast<const void*>(target), stolenBytes);
 
     // Allocate executable stub first so we know its exact virtual address for rel32 CALL/JMP
-    constexpr size_t kStubCapacity = 256;
+    constexpr size_t kStubCapacity = 512;
     void* stub = VirtualAlloc(nullptr, kStubCapacity, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!stub) {
         return false;
@@ -406,21 +406,26 @@ bool MidHook::Install(uintptr_t target, MidHookCallback callback, size_t stolenB
 
     const uintptr_t stubBase = reinterpret_cast<uintptr_t>(stub);
     std::vector<uint8_t> code;
-    code.reserve(128);
+    code.reserve(256);
 
-    // Save EFLAGS, GPRs, and XMM0..XMM3, then save &HookContext in callee-saved EBX
+    // Save EFLAGS, GPRs, and XMM0..XMM7, then save &HookContext in callee-saved EBX
     // and enforce 16-byte stack alignment before calling cdecl callback(ctx, userData).
     const uint8_t prologue[] = {
         0x9C,                               // pushfd
         0x60,                               // pushad
-        0x83, 0xEC, 0x40,                   // sub esp, 0x40 (XMM0..XMM3)
+        0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, // sub esp, 0x80 (XMM0..XMM7)
         0xF3, 0x0F, 0x7F, 0x04, 0x24,       // movdqu [esp+0x00], xmm0
         0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x10, // movdqu [esp+0x10], xmm1
         0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x20, // movdqu [esp+0x20], xmm2
         0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x30, // movdqu [esp+0x30], xmm3
+        0xF3, 0x0F, 0x7F, 0x64, 0x24, 0x40, // movdqu [esp+0x40], xmm4
+        0xF3, 0x0F, 0x7F, 0x6C, 0x24, 0x50, // movdqu [esp+0x50], xmm5
+        0xF3, 0x0F, 0x7F, 0x74, 0x24, 0x60, // movdqu [esp+0x60], xmm6
+        0xF3, 0x0F, 0x7F, 0x7C, 0x24, 0x70, // movdqu [esp+0x70], xmm7
         0x89, 0xE3,                         // mov ebx, esp (&HookContext)
         0x83, 0xE4, 0xF0,                   // and esp, -16
-        0x83, 0xEC, 0x08                    // sub esp, 8 (aligned after 2 pushes)
+        0x83, 0xEC, 0x08,                   // sub esp, 8 (aligned after 2 pushes)
+        0xFC                                // cld (the callback expects DF clear)
     };
     EmitBytes(code, prologue, sizeof(prologue));
 
@@ -435,14 +440,18 @@ bool MidHook::Install(uintptr_t target, MidHookCallback callback, size_t stolenB
     int32_t relCall = static_cast<int32_t>(reinterpret_cast<uintptr_t>(callback) - (callInsnAddr + 5));
     EmitU32(code, static_cast<uint32_t>(relCall));
 
-    // Restore ESP to &HookContext, then restore XMM0..XMM3, GPRs, EFLAGS
+    // Restore ESP to &HookContext, then restore XMM0..XMM7, GPRs, EFLAGS
     const uint8_t epilogue[] = {
         0x89, 0xDC,                         // mov esp, ebx
         0xF3, 0x0F, 0x6F, 0x04, 0x24,       // movdqu xmm0, [esp+0x00]
         0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x10, // movdqu xmm1, [esp+0x10]
         0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x20, // movdqu xmm2, [esp+0x20]
         0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x30, // movdqu xmm3, [esp+0x30]
-        0x83, 0xC4, 0x40,                   // add esp, 0x40
+        0xF3, 0x0F, 0x6F, 0x64, 0x24, 0x40, // movdqu xmm4, [esp+0x40]
+        0xF3, 0x0F, 0x6F, 0x6C, 0x24, 0x50, // movdqu xmm5, [esp+0x50]
+        0xF3, 0x0F, 0x6F, 0x74, 0x24, 0x60, // movdqu xmm6, [esp+0x60]
+        0xF3, 0x0F, 0x6F, 0x7C, 0x24, 0x70, // movdqu xmm7, [esp+0x70]
+        0x81, 0xC4, 0x80, 0x00, 0x00, 0x00, // add esp, 0x80
         0x61,                               // popad
         0x9D                                // popfd
     };
@@ -493,7 +502,7 @@ void MidHook::Remove() {
 }
 
 void* HookIAT(const char* dllName, const char* funcName, void* replacement) {
-    HMODULE exe = GetModuleHandleW(nullptr);
+    const auto exe = reinterpret_cast<HMODULE>(Pattern::ImageBase());
     if (!exe || !dllName || !funcName || !replacement) return nullptr;
 
     auto base = reinterpret_cast<uintptr_t>(exe);

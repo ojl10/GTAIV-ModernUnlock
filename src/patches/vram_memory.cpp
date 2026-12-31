@@ -16,6 +16,9 @@
 #include <cstring>
 #include <mutex>
 
+// The code patterns and the approach of these patches come from FusionFix's memory.ixx
+// (GPL-3.0), Copyright (c) ThirteenAG and contributors.
+
 namespace ModernUnlock {
 
 namespace {
@@ -211,7 +214,7 @@ uint64_t QueryDxgiVramBytes(const D3DADAPTER_IDENTIFIER9* d3dId) {
 
 // Queries DXGI for the dedicated/budget video memory of the active GPU.
 // Supports NVIDIA, AMD, Intel, hybrid/multi-GPU, DXVK (including hideNvidiaGpu spoofing),
-// early calls before D3D9 device creation, and strictly caps at 4095 MB to avoid 32-bit EAX wraparound.
+// early calls before D3D9 device creation, and caps at 4095 MB because parts of the game keep only the low 32 bits.
 uint32_t DetectActiveGpuVramBytes() {
     const auto& cfg = Config::Get();
     const uint64_t minBytes = static_cast<uint64_t>(cfg.minVRAM_MB) * 1024ULL * 1024ULL;
@@ -279,11 +282,8 @@ uint32_t DetectActiveGpuVramBytes() {
     return finalBytes;
 }
 
-uint32_t __cdecl HookedGetAvailableVideoMemory() {
-    if (!Config::Get().fixModernVRAM) {
-        using OrigFn = uint32_t(__cdecl*)();
-        return g_getAvailVramHook.Original<OrigFn>()();
-    }
+// The game's function returns 64 bits (EDX:EAX) and callers do 64-bit maths with it, so EDX must be right too.
+uint64_t __cdecl HookedGetAvailableVideoMemory() {
     return DetectActiveGpuVramBytes();
 }
 

@@ -6,7 +6,10 @@ param(
     [switch]$WithTests,
 
     [ValidateSet("Auto", "MSVC", "MinGW")]
-    [string]$Toolchain = "Auto"
+    [string]$Toolchain = "Auto",
+
+    # GTAIV.exe 1.2.0.59: with -WithTests, also checks the patches against the real game code
+    [string]$GameExe = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -79,7 +82,7 @@ if ($Toolchain -in @("Auto", "MSVC")) {
             $buildTestsFlag = if ($WithTests) { "ON" } else { "OFF" }
 
             & $cmakeMsvc -S $Root -B $msvcBuildDir -A Win32 `
-                "-DBUILD_TESTS=$buildTestsFlag" `
+                "-DBUILD_TESTS=$buildTestsFlag" "-DGTAIV_EXE=$($GameExe -replace '\\', '/')" `
                 "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$BuildDir" `
                 "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$BuildDir"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -92,15 +95,9 @@ if ($Toolchain -in @("Auto", "MSVC")) {
 
             if ($WithTests) {
                 Write-Host "Running offline unit tests..." -ForegroundColor Cyan
-                $testExe = Join-Path $OutDir "GTAIV.ModernUnlock.Tests.exe"
-                if (Test-Path $testExe) {
-                    & $testExe
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                } else {
-                    $ctestMsvc = Join-Path (Split-Path -Parent $cmakeMsvc) "ctest.exe"
-                    & $ctestMsvc --test-dir $msvcBuildDir -C $Config --output-on-failure
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                }
+                $ctestMsvc = Join-Path (Split-Path -Parent $cmakeMsvc) "ctest.exe"
+                & $ctestMsvc --test-dir $msvcBuildDir -C $Config --output-on-failure
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
 
             Write-Host "Output: $(Join-Path $OutDir 'GTAIV.ModernUnlock.asi')" -ForegroundColor Green
@@ -143,7 +140,7 @@ if ($gxxPath) {
             "-DCMAKE_BUILD_TYPE=$Config" `
             "-DCMAKE_CXX_COMPILER=$gxxPath" `
             "-DCMAKE_MAKE_PROGRAM=$ninjaExe" `
-            "-DBUILD_TESTS=$buildTestsFlag" `
+            "-DBUILD_TESTS=$buildTestsFlag" "-DGTAIV_EXE=$($GameExe -replace '\\', '/')" `
             "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$OutDir" `
             "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$OutDir"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -157,7 +154,7 @@ if ($gxxPath) {
             Write-Host "Running offline unit tests via CTest..." -ForegroundColor Cyan
             $ctestExe = Find-Executable -Names @("ctest.exe") -ExtraDirs @((Split-Path -Parent $cmakeExe), $gxxDir)
             if ($ctestExe) {
-                & $ctestExe --test-dir $mingwCmakeDir --output-on-failure
+                & $ctestExe --test-dir $mingwCmakeDir --output-on-failure --parallel 3
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } else {
                 & (Join-Path $OutDir "GTAIV.ModernUnlock.Tests.exe")
@@ -178,52 +175,36 @@ if ($gxxPath) {
         $commonWarnings = @("-Wall", "-Wextra", "-Wno-missing-field-initializers")
         $staticLink = @("-static-libgcc", "-static-libstdc++", "-static")
 
-        $Sources = @(
-            "src/dllmain.cpp",
-            "src/core/logger.cpp",
-            "src/core/config.cpp",
-            "src/core/pattern.cpp",
-            "src/core/hook.cpp",
-            "src/core/crash_handler.cpp",
-            "src/game/game_vars.cpp",
-            "src/patches/boot_diagnostics.cpp",
-            "src/patches/vram_memory.cpp",
-            "src/patches/framerate_unlock.cpp"
-        ) | ForEach-Object { Join-Path $Root $_ }
+        # What CMake's configure_file does: build the default settings file into the mod
+        $generated = Join-Path $OutDir "generated"
+        New-Item -ItemType Directory -Force -Path $generated | Out-Null
+        $ini = [System.IO.File]::ReadAllText((Join-Path $Root "config\GTAIV.ModernUnlock.ini"))
+        $template = [System.IO.File]::ReadAllText((Join-Path $Root "src\core\default_ini.hpp.in"))
+        [System.IO.File]::WriteAllText((Join-Path $generated "default_ini.hpp"), $template.Replace("@MODERNUNLOCK_DEFAULT_INI@", $ini))
+
+        $includes = @("-I", (Join-Path $Root "src"), "-I", $generated)
+        $libs = @("-ld3d9", "-ldxgi", "-lversion", "-lpsapi", "-luser32", "-lgdi32", "-lkernel32", "-ladvapi32")
+        $dllMain = Join-Path $Root "src\dllmain.cpp"
+        $CoreSources = @(Get-ChildItem -Path (Join-Path $Root "src") -Recurse -Filter "*.cpp" |
+            ForEach-Object { $_.FullName } | Where-Object { $_ -ne $dllMain })
 
         $OutAsi = Join-Path $OutDir "GTAIV.ModernUnlock.asi"
-        & $gxxPath -m32 -std=c++20 @optFlags -shared @commonWarnings @commonDefines `
-            -I (Join-Path $Root "src") `
-            @Sources `
-            -o $OutAsi `
-            -ld3d9 -ldxgi -lversion -lpsapi -luser32 -lkernel32 -ladvapi32 `
-            @staticLink
+        & $gxxPath -m32 -std=c++20 @optFlags -shared @commonWarnings @commonDefines @includes `
+            $dllMain @CoreSources -o $OutAsi @libs @staticLink
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         Copy-Item -Force (Join-Path $Root "config\GTAIV.ModernUnlock.ini") (Join-Path $OutDir "GTAIV.ModernUnlock.ini")
 
         if ($WithTests) {
             Write-Host "Building offline unit tests..." -ForegroundColor Cyan
-            $TestSources = @(
-                "tests/unit_tests.cpp",
-                "src/core/config.cpp",
-                "src/core/logger.cpp",
-                "src/core/pattern.cpp",
-                "src/core/hook.cpp"
-            ) | ForEach-Object { Join-Path $Root $_ }
-
-            $OutTest = Join-Path $OutDir "GTAIV.ModernUnlock.Tests.exe"
-            & $gxxPath -m32 -std=c++20 @optFlags @commonWarnings @commonDefines `
-                -I (Join-Path $Root "src") `
-                @TestSources `
-                -o $OutTest `
-                -luser32 -lkernel32 `
-                @staticLink
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-            Write-Host "Running offline unit tests..." -ForegroundColor Cyan
-            & $OutTest
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($test in @(@("unit_tests.cpp", "Tests"), @("feature_tests.cpp", "FeatureTests"))) {
+                $OutTest = Join-Path $OutDir "GTAIV.ModernUnlock.$($test[1]).exe"
+                & $gxxPath -m32 -std=c++20 @optFlags @commonWarnings @commonDefines @includes `
+                    (Join-Path $Root "tests\$($test[0])") @CoreSources -o $OutTest @libs @staticLink
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                & $OutTest
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
         }
     }
 

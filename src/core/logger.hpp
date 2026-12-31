@@ -14,7 +14,10 @@ enum class LogLevel {
 
 class Logger {
 public:
-    static void Init(const std::wstring& logPath, bool verbose);
+    // If `archiveFolder` is given, the log of the session before is moved there first (the newest
+    // `keep` are kept), so starting the game again after a crash does not wipe the crash details.
+    static void Init(const std::wstring& logPath, bool verbose,
+                     const std::wstring& archiveFolder = {}, size_t keep = 10);
     static void Shutdown(bool processTerminating = false);
     static void SetVerbose(bool verbose);
     static void Log(LogLevel level, const char* fmt, ...);

@@ -16,7 +16,8 @@ struct GameVars {
     std::atomic<HWND> gameHwnd{ nullptr };
 
     // Timing
-    float* pTimeStep = nullptr;
+    float* pTimeStep = nullptr;        // seconds; the reciprocal is stored right behind it
+    float* pCamTimeStep = nullptr;     // the cameras' own step
     uint32_t* pTimeInMs = nullptr;
     uint32_t* pFrameCount = nullptr;
 
@@ -24,6 +25,9 @@ struct GameVars {
     bool* pMenuActive = nullptr;
     uint8_t* pLoadscreenShown = nullptr;
     uint32_t* pCutsceneState = nullptr;
+
+    // rage::scrThread::sm_Threads: pointer to the thread pointers, then their number (uint16)
+    uint32_t* pScriptThreads = nullptr;
 
     // Physics
     int32_t* pNumTimeSlices = nullptr;

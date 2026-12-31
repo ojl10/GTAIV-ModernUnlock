@@ -1,4 +1,5 @@
 #include "core/logger.hpp"
+#include "core/paths.hpp"
 
 #include <windows.h>
 #include <algorithm>
@@ -28,15 +29,23 @@ const char* LevelToStr(LogLevel level) {
     return "INFO ";
 }
 
-std::string WideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
-                                     nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) return {};
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
-                        out.data(), needed, nullptr, nullptr);
-    return out;
+// Moves the log of the last session into the archive folder, named by when it was last written.
+void ArchiveOldLog(const std::wstring& path, const std::wstring& archiveFolder, size_t keep) {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (archiveFolder.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) ||
+        (info.nFileSizeHigh == 0 && info.nFileSizeLow == 0) || !Paths::EnsureFolder(archiveFolder)) {
+        return;
+    }
+    FILETIME local{};
+    SYSTEMTIME st{};
+    if (!FileTimeToLocalFileTime(&info.ftLastWriteTime, &local) || !FileTimeToSystemTime(&local, &st)) {
+        GetLocalTime(&st);
+    }
+    const std::wstring dst = archiveFolder + L"GTAIV.ModernUnlock-" + Paths::TimeStamp(st) + L".log";
+    if (!MoveFileExW(path.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+        CopyFileW(path.c_str(), dst.c_str(), FALSE);
+    }
+    Paths::PruneFiles(archiveFolder, L"GTAIV.ModernUnlock-*.log", keep);
 }
 
 HANDLE OpenLogHandle(const std::wstring& path) {
@@ -84,7 +93,7 @@ std::wstring GetTempDirW() {
 
 } // namespace
 
-void Logger::Init(const std::wstring& logPath, bool verbose) {
+void Logger::Init(const std::wstring& logPath, bool verbose, const std::wstring& archiveFolder, size_t keep) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     g_verbose.store(verbose, std::memory_order_relaxed);
 
@@ -96,6 +105,7 @@ void Logger::Init(const std::wstring& logPath, bool verbose) {
     }
 
     std::wstring activePath = logPath;
+    ArchiveOldLog(activePath, archiveFolder, keep);
     HANDLE h = OpenLogHandle(activePath);
     bool usedFallback = false;
 
@@ -108,6 +118,7 @@ void Logger::Init(const std::wstring& logPath, bool verbose) {
             std::wstring dir = localAppData + L"GTAIV.ModernUnlock";
             CreateDirectoryW(dir.c_str(), nullptr);
             std::wstring candidate = dir + L"\\GTAIV.ModernUnlock.log";
+            ArchiveOldLog(candidate, archiveFolder, keep);
             h = OpenLogHandle(candidate);
             if (h != INVALID_HANDLE_VALUE) {
                 activePath = candidate;
@@ -148,8 +159,8 @@ void Logger::Init(const std::wstring& logPath, bool verbose) {
         }
 
         if (usedFallback) {
-            std::string primaryUtf8 = WideToUtf8(logPath);
-            std::string activeUtf8 = WideToUtf8(activePath);
+            std::string primaryUtf8 = Paths::ToUtf8(logPath);
+            std::string activeUtf8 = Paths::ToUtf8(activePath);
             char warnLine[1024]{};
             int wn = std::snprintf(warnLine, sizeof(warnLine),
                 "[%02u:%02u:%02u.%03u] [WARN ] Primary log path unwritable ('%s'); using fallback '%s'.\n",

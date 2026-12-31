@@ -7,6 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue" # the progress bar makes downloads many times slower in Windows PowerShell
 
 # Ensure TLS 1.2+ for GitHub downloads on Windows PowerShell 5.1
 try {
@@ -117,82 +118,170 @@ function Resolve-PackageFile([string]$Name) {
     return ""
 }
 
-function Download-UltimateAsiLoader([string]$TargetGameDir) {
-    Write-Host "Fetching latest 32-bit Ultimate ASI Loader release from GitHub..." -ForegroundColor Cyan
-    $hdr = @{ "User-Agent" = "GTAIV.ModernUnlock-Installer" }
-    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ThirteenAG/Ultimate-ASI-Loader/releases/latest" -Headers $hdr
-    $asset = $rel.assets | Where-Object { $_.name -eq "Ultimate-ASI-Loader-NoPDB.zip" } | Select-Object -First 1
-    if (-not $asset) {
-        $asset = $rel.assets | Where-Object { $_.name -eq "Ultimate-ASI-Loader.zip" } | Select-Object -First 1
+# Fixed versions, checked against the SHA-256 that GitHub lists for them. A file that was changed on the way, or
+# replaced later, is never installed. To move to a newer version, change Version, Url and Sha256 together.
+$Downloads = @{
+    AsiLoader = @{
+        Name    = "Ultimate ASI Loader (32-bit)"
+        Version = "10.1.4"
+        Url     = "https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.4/Ultimate-ASI-Loader-NoPDB.zip"
+        Sha256  = "3b4b3a491ae0a55cb9c2a4ad0106dc4126368a7efb2e02d39d4f7119fd129a0a"
     }
-    if (-not $asset) {
-        throw "Could not find Win32 asset in Ultimate ASI Loader release $($rel.tag_name)."
+    Dxvk = @{
+        Name    = "DXVK"
+        Version = "3.2.1"
+        Url     = "https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz"
+        Sha256  = "18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c"
     }
+}
 
-    $tmp = Join-Path $env:TEMP ("GTAIV_MU_UAL_" + [Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+function Assert-Sha256([string]$FilePath, [string]$Expected) {
+    $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash
+    if ($actual -ne $Expected) {
+        throw "The downloaded file is not the expected one, so it was not installed (SHA-256 is $actual, should be $Expected)."
+    }
+}
+
+function New-TempFolder {
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ("GTAIV_MU_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $path | Out-Null
+    return $path
+}
+
+# Downloads into $Folder and returns the path of the verified file.
+function Get-VerifiedDownload($Item, [string]$Folder) {
+    $file = Join-Path $Folder ([System.IO.Path]::GetFileName($Item.Url))
+    Write-Host "  Downloading $($Item.Name) $($Item.Version)..."
+    Invoke-WebRequest -Uri $Item.Url -OutFile $file -UserAgent "GTAIV.ModernUnlock-Installer" -UseBasicParsing
+    Assert-Sha256 $file $Item.Sha256
+    Write-Host "  Checksum is correct." -ForegroundColor Gray
+    return $file
+}
+
+function Install-UltimateAsiLoader([string]$TargetGameDir) {
+    $item = $Downloads.AsiLoader
+    if ($WhatIf) {
+        Write-Host "  Would download and install $($item.Name) $($item.Version) as dinput8.dll"
+        return
+    }
+    $tmp = New-TempFolder
     try {
-        $zip = Join-Path $tmp $asset.name
-        Write-Host "  Downloading $($asset.name) ($($rel.tag_name))..."
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -Headers $hdr -UseBasicParsing
-        Expand-Archive -Path $zip -DestinationPath $tmp -Force
-        $dll = Get-ChildItem -Path $tmp -Recurse -Filter "dinput8.dll" | Select-Object -First 1
-        if (-not $dll) { throw "dinput8.dll not found inside downloaded archive." }
-        if (-not (Test-IsPe32 $dll.FullName)) { throw "Downloaded dinput8.dll is not 32-bit (x86)." }
-        if (-not $WhatIf) {
-            Copy-Item -Force -LiteralPath $dll.FullName -Destination (Join-Path $TargetGameDir "dinput8.dll")
-        }
-        Write-Host "  Installed 32-bit Ultimate ASI Loader ($($rel.tag_name)) -> dinput8.dll" -ForegroundColor Green
+        $zip = Get-VerifiedDownload $item $tmp
+        $out = Join-Path $tmp "files"
+        Expand-Archive -LiteralPath $zip -DestinationPath $out
+        $dll = Get-ChildItem -Path $out -Recurse -Filter "dinput8.dll" | Select-Object -First 1
+        if (-not $dll) { throw "dinput8.dll not found inside the downloaded archive." }
+        if (-not (Test-IsPe32 $dll.FullName)) { throw "The downloaded dinput8.dll is not 32-bit (x86)." }
+        Copy-Item -Force -LiteralPath $dll.FullName -Destination (Join-Path $TargetGameDir "dinput8.dll")
+        Write-Host "  Installed $($item.Name) $($item.Version) -> dinput8.dll" -ForegroundColor Green
     } finally {
         Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
     }
 }
 
-function Download-Dxvk32([string]$TargetGameDir) {
-    Write-Host "Fetching latest 32-bit DXVK release from GitHub..." -ForegroundColor Cyan
-    $hdr = @{ "User-Agent" = "GTAIV.ModernUnlock-Installer" }
-    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/doitsujin/dxvk/releases/latest" -Headers $hdr
-    $asset = $rel.assets | Where-Object { $_.name -match "^dxvk-.*\.tar\.gz$" } | Select-Object -First 1
-    if (-not $asset) {
-        throw "Could not find .tar.gz asset in DXVK release $($rel.tag_name)."
+function Install-Dxvk32([string]$TargetGameDir) {
+    $item = $Downloads.Dxvk
+    if ($WhatIf) {
+        Write-Host "  Would download and install $($item.Name) $($item.Version) as d3d9.dll, with a dxvk.conf"
+        return
     }
+    $tarCmd = Get-Command tar.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $tarCmd) { throw "Windows' own 'tar' tool was not found; please install DXVK by hand." }
 
-    $tarCmd = Get-Command tar -ErrorAction SilentlyContinue
-    if (-not $tarCmd) {
-        throw "Windows built-in 'tar' utility not found; please install 32-bit DXVK manually from https://github.com/doitsujin/dxvk/releases"
-    }
-
-    $tmp = Join-Path $env:TEMP ("GTAIV_MU_DXVK_" + [Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $tmp = New-TempFolder
     try {
-        $tgz = Join-Path $tmp $asset.name
-        Write-Host "  Downloading $($asset.name) ($($rel.tag_name))..."
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tgz -Headers $hdr -UseBasicParsing
-        & $tarCmd.Source -xzf $tgz -C $tmp
-        if ($LASTEXITCODE -ne 0) { throw "Failed to extract $($asset.name)." }
+        $tgz = Get-VerifiedDownload $item $tmp
+        $out = Join-Path $tmp "files"
+        New-Item -ItemType Directory -Path $out | Out-Null
+        & $tarCmd.Source -xzf $tgz -C $out
+        if ($LASTEXITCODE -ne 0) { throw "The archive could not be unpacked." }
+        $dll = Get-ChildItem -Path $out -Recurse -Filter "d3d9.dll" | Where-Object { $_.Directory.Name -eq "x32" } | Select-Object -First 1
+        if (-not $dll) { throw "x32\d3d9.dll not found inside the DXVK archive." }
+        if (-not (Test-IsPe32 $dll.FullName)) { throw "The downloaded d3d9.dll is not 32-bit (x86)." }
+        Copy-Item -Force -LiteralPath $dll.FullName -Destination (Join-Path $TargetGameDir "d3d9.dll")
 
-        $dll = Get-ChildItem -Path $tmp -Recurse -Filter "d3d9.dll" | Where-Object { $_.Directory.Name -eq "x32" } | Select-Object -First 1
-        if (-not $dll) { throw "x32\d3d9.dll not found inside DXVK archive." }
-        if (-not (Test-IsPe32 $dll.FullName)) { throw "Downloaded d3d9.dll is not 32-bit (x86)." }
-
-        if (-not $WhatIf) {
-            Copy-Item -Force -LiteralPath $dll.FullName -Destination (Join-Path $TargetGameDir "d3d9.dll")
-            $confPath = Join-Path $TargetGameDir "dxvk.conf"
-            if (-not (Test-Path -LiteralPath $confPath)) {
-                $dxvkConf = @"
+        $confPath = Join-Path $TargetGameDir "dxvk.conf"
+        if (-not (Test-Path -LiteralPath $confPath)) {
+            $dxvkConf = @"
 # DXVK configuration for GTA IV: The Complete Edition (32-bit D3D9 -> Vulkan)
 # Low input latency for unlocked/high-FPS gameplay
 d3d9.maxFrameLatency = 1
 # Uncomment below to force VSync off regardless of in-game setting:
 # d3d9.presentInterval = 0
 "@
-                Set-Content -Path $confPath -Value $dxvkConf -Encoding ASCII
-            }
+            Set-Content -LiteralPath $confPath -Value $dxvkConf -Encoding ASCII
         }
-        Write-Host "  Installed 32-bit DXVK ($($rel.tag_name)) -> d3d9.dll + dxvk.conf" -ForegroundColor Green
+        Write-Host "  Installed $($item.Name) $($item.Version) -> d3d9.dll + dxvk.conf" -ForegroundColor Green
     } finally {
         Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
     }
+}
+
+function Read-IniValues([string[]]$Lines) {
+    $values = [ordered]@{}
+    $section = ""
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*\[([^\]]+)\]') {
+            $section = $Matches[1].Trim()
+            if (-not $values.Contains($section)) { $values[$section] = [ordered]@{} }
+        } elseif ($section -and $line -match '^\s*([^;#=\s][^=]*?)\s*=\s*(.*)$') {
+            $values[$section][$Matches[1]] = $Matches[2].TrimEnd()
+        }
+    }
+    return $values
+}
+
+# The new settings file with the player's own values filled in. Returns $null if the old file already has every setting.
+function Merge-Settings([string[]]$NewLines, [string[]]$OldLines) {
+    $new = Read-IniValues $NewLines
+    $old = Read-IniValues $OldLines
+    $complete = $true
+    foreach ($section in $new.Keys) {
+        if (-not $old.Contains($section)) { $complete = $false; break }
+        if ($section -eq "MissionCaps") { continue } # the player's own list
+        foreach ($key in $new[$section].Keys) {
+            if (-not $old[$section].Contains($key)) { $complete = $false }
+        }
+    }
+    if ($complete) { return $null }
+
+    $result = New-Object System.Collections.Generic.List[string]
+    $section = ""
+    $addOwnEntries = {
+        # Entries only the player has, such as their own mission caps
+        if ($section -and $old.Contains($section)) {
+            $own = @($old[$section].Keys | Where-Object { -not $new[$section].Contains($_) })
+            if ($own.Count) {
+                while ($result.Count -and -not $result[$result.Count - 1].Trim()) { $result.RemoveAt($result.Count - 1) }
+                foreach ($key in $own) { $result.Add("$key=$($old[$section][$key])") }
+                $result.Add("")
+            }
+        }
+    }
+    foreach ($line in $NewLines) {
+        if ($line -match '^\s*\[([^\]]+)\]') {
+            . $addOwnEntries
+            $section = $Matches[1].Trim()
+        } elseif ($section -and $line -match '^\s*([^;#=\s][^=]*?)\s*=' -and $old.Contains($section)) {
+            $key = $Matches[1]
+            if ($old[$section].Contains($key)) {
+                $result.Add("$key=$($old[$section][$key])")
+                continue
+            }
+            if ($section -eq "MissionCaps") { continue } # removed by the player
+        }
+        $result.Add($line)
+    }
+    . $addOwnEntries
+    return ,$result.ToArray()
+}
+
+function Find-FusionFix([string]$TargetGameDir) {
+    foreach ($folder in @("plugins", "scripts", "update", ".")) {
+        $path = Join-Path (Join-Path $TargetGameDir $folder) "GTAIV.EFLC.FusionFix.asi"
+        if (Test-Path -LiteralPath $path) { return $path }
+    }
+    return ""
 }
 
 # ============================================================================
@@ -248,6 +337,11 @@ if ($exeVer -and ($exeVer -notmatch "^1\.2\.0\.")) {
 
 $pluginsDir = Join-Path $GameDir "plugins"
 
+if (Get-Process -Name "GTAIV" -ErrorAction SilentlyContinue) {
+    Write-Host "GTA IV is running. Please close it first, then start this again." -ForegroundColor Red
+    exit 1
+}
+
 # --- UNINSTALL FLOW ---
 if ($Uninstall) {
     $removed = 0
@@ -266,6 +360,13 @@ if ($Uninstall) {
     if ((Test-Path -LiteralPath $iniTarget) -and (Ask-YesNo "Also remove your GTAIV.ModernUnlock.ini settings file?" $false)) {
         if (-not $WhatIf) { Remove-Item -Force -LiteralPath $iniTarget }
         Write-Host "  Removed: $iniTarget" -ForegroundColor Green
+        $removed++
+    }
+
+    $dataDir = Join-Path $pluginsDir "GTAIV.ModernUnlock"
+    if ((Test-Path -LiteralPath $dataDir) -and (Ask-YesNo "Also remove its session reports, old logs and crash dumps (plugins\GTAIV.ModernUnlock\)?" $false)) {
+        if (-not $WhatIf) { Remove-Item -Recurse -Force -LiteralPath $dataDir }
+        Write-Host "  Removed: $dataDir" -ForegroundColor Green
         $removed++
     }
 
@@ -302,15 +403,11 @@ if (-not (Test-IsPe32 $asiSrc)) {
 }
 
 # Check for known conflicting mods / stale legacy loaders
-$fusionFixPath = Join-Path $pluginsDir "GTAIV.EFLC.FusionFix.asi"
-if (Test-Path -LiteralPath $fusionFixPath) {
+$fusionFixPath = Find-FusionFix $GameDir
+if ($fusionFixPath) {
     Write-Host ""
-    Write-Host "WARNING: FusionFix (GTAIV.EFLC.FusionFix.asi) is already installed in plugins\." -ForegroundColor Yellow
-    Write-Host "         Running both mods together with overlapping hooks can cause crashes." -ForegroundColor Yellow
-    if (-not (Ask-YesNo "Continue installing GTAIV.ModernUnlock anyway?" $false)) {
-        Write-Host "Installation cancelled." -ForegroundColor Yellow
-        exit 0
-    }
+    Write-Host "FusionFix is installed. GTAIV.ModernUnlock will run in companion mode next to it:" -ForegroundColor Cyan
+    Write-Host "  FusionFix keeps doing the game fixes; this mod adds session reports, crash reports, the overlay and smart FPS caps."
 }
 
 foreach ($legacy in @("dsound.dll", "xlive.dll")) {
@@ -334,7 +431,16 @@ if ($iniSrc) {
         if (-not $WhatIf) { Copy-Item -Force -LiteralPath $iniSrc -Destination $iniDst }
         Write-Host "      Installed default GTAIV.ModernUnlock.ini" -ForegroundColor Green
     } else {
-        Write-Host "      Kept your existing GTAIV.ModernUnlock.ini (settings preserved)" -ForegroundColor Yellow
+        $merged = Merge-Settings (Get-Content -LiteralPath $iniSrc) (Get-Content -LiteralPath $iniDst)
+        if ($merged) {
+            if (-not $WhatIf) {
+                Copy-Item -Force -LiteralPath $iniDst -Destination "$iniDst.old"
+                [System.IO.File]::WriteAllLines($iniDst, [string[]]$merged) # UTF-8 without a byte order mark
+            }
+            Write-Host "      Added the new settings to your GTAIV.ModernUnlock.ini and kept your values (old file: GTAIV.ModernUnlock.ini.old)" -ForegroundColor Green
+        } else {
+            Write-Host "      Kept your existing GTAIV.ModernUnlock.ini" -ForegroundColor Green
+        }
     }
 }
 
@@ -348,7 +454,7 @@ if (Test-Path -LiteralPath $ualDst) {
     Write-Host ""
     if (Ask-YesNo "[2/3] dinput8.dll (32-bit Ultimate ASI Loader) is required to load .asi mods. Download it from GitHub now?" $true) {
         try {
-            Download-UltimateAsiLoader $GameDir
+            Install-UltimateAsiLoader $GameDir
         } catch {
             Write-Host "  Could not auto-download Ultimate ASI Loader: $($_.Exception.Message)" -ForegroundColor Red
             Write-Host "  Manual link: https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases (download Win32, not x64)" -ForegroundColor Yellow
@@ -369,7 +475,7 @@ if (Test-Path -LiteralPath $dxvkDst) {
     Write-Host "DXVK translates GTA IV's old DirectX 9 renderer to Vulkan (recommended for modern AMD, NVIDIA & Intel GPUs with Vulkan 1.3)." -ForegroundColor Gray
     if (Ask-YesNo "[3/3] Download and install 32-bit DXVK (d3d9.dll + dxvk.conf) from GitHub now?" $true) {
         try {
-            Download-Dxvk32 $GameDir
+            Install-Dxvk32 $GameDir
         } catch {
             Write-Host "  Could not auto-download DXVK: $($_.Exception.Message)" -ForegroundColor Red
             Write-Host "  Manual link: https://github.com/doitsujin/dxvk/releases (copy x32\d3d9.dll next to GTAIV.exe)" -ForegroundColor Yellow
@@ -387,4 +493,6 @@ Write-Host "Next steps:"
 Write-Host "  1. Launch Grand Theft Auto IV from Steam."
 Write-Host "  2. In Options -> Graphics, turn VSync OFF for unlocked FPS (or set TargetFPS in plugins\GTAIV.ModernUnlock.ini)."
 Write-Host "  3. Press F10 in-game anytime to toggle a temporary 30 FPS cap for QTEs (e.g. final helicopter climb)."
-Write-Host "  4. Check plugins\GTAIV.ModernUnlock.log after launch to verify all patches loaded cleanly."
+Write-Host "  4. Press F11 in-game to show FPS, frame times and free memory."
+Write-Host "  5. After each session, or a crash, start the game again and open"
+Write-Host "     plugins\GTAIV.ModernUnlock\Last session report.html"

@@ -11,6 +11,10 @@ namespace ModernUnlock {
 // Example: "8B 0D ? ? ? ? 83 EC ? 33 C0"
 class Pattern {
 public:
+    // The scanned image: the main executable, or a mapped copy of it in the offline tests.
+    static uintptr_t ImageBase();
+    static void SetImageBaseForTesting(uintptr_t base);
+
     static uintptr_t Find(const char* pattern, intptr_t offset = 0);
     static uintptr_t FindUnique(const char* pattern, intptr_t offset = 0, size_t* outCount = nullptr);
     static std::vector<uintptr_t> FindAll(const char* pattern);

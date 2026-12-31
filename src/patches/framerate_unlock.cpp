@@ -4,177 +4,30 @@
 #include "core/hook.hpp"
 #include "core/logger.hpp"
 #include "core/pattern.hpp"
+#include "game/frame_clock.hpp"
 #include "game/game_vars.hpp"
+#include "game/scripts.hpp"
+#include "runtime/frame_loop.hpp"
+#include "runtime/pacing.hpp"
 
 #include <windows.h>
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <mutex>
+#include <string>
 #include <vector>
+
+// Code patterns and several of these fixes come from FusionFix (GPL-3.0), Copyright (c) ThirteenAG and contributors.
 
 namespace ModernUnlock {
 
 namespace {
 
-// ============================================================================
-// High-Resolution Frame Pacer (WaitableTimerEx + winmm fallback + spin)
-// ============================================================================
-class HighResFrameLimiter {
-public:
-    void SetLimit(float fps) {
-        if (fps > 0.0f) {
-            m_period.store(static_cast<LONGLONG>(static_cast<double>(Frequency()) / static_cast<double>(fps)),
-                           std::memory_order_relaxed);
-        } else {
-            m_period.store(0, std::memory_order_relaxed);
-        }
-        m_restart.store(true, std::memory_order_relaxed);
-    }
-
-    bool IsActive() const {
-        return m_period.load(std::memory_order_relaxed) > 0;
-    }
-
-    void Sync() {
-        const LONGLONG slot = m_period.load(std::memory_order_relaxed);
-        if (slot <= 0) return;
-
-        const LONGLONG now = Now();
-        if (m_restart.exchange(false, std::memory_order_relaxed) || now >= m_next) {
-            m_next = now + slot;
-            return;
-        }
-        WaitUntil(m_next);
-        m_next += slot;
-    }
-
-    static void ShutdownTimers() {
-        std::lock_guard<std::mutex> lock(s_timerMutex);
-        if (s_timerPeriodActive && s_timeEndPeriod) {
-            s_timeEndPeriod(1);
-            s_timerPeriodActive = false;
-        }
-        s_timeEndPeriod = nullptr;
-        if (s_hWinmm) {
-            FreeLibrary(s_hWinmm);
-            s_hWinmm = nullptr;
-        }
-        if (s_hTimer) {
-            CloseHandle(s_hTimer);
-            s_hTimer = nullptr;
-        }
-        s_timerReady.store(false, std::memory_order_release);
-    }
-
-private:
-    using TimePeriodFn = UINT(WINAPI*)(UINT);
-
-    static LONGLONG Frequency() {
-        static const LONGLONG freq = [] {
-            LARGE_INTEGER li{};
-            QueryPerformanceFrequency(&li);
-            return li.QuadPart;
-        }();
-        return freq;
-    }
-
-    static LONGLONG Now() {
-        LARGE_INTEGER li{};
-        QueryPerformanceCounter(&li);
-        return li.QuadPart;
-    }
-
-    static HANDLE GetOrCreateTimer() {
-        if (s_timerReady.load(std::memory_order_acquire)) {
-            return s_hTimer;
-        }
-
-        std::lock_guard<std::mutex> lock(s_timerMutex);
-        if (!s_timerReady.load(std::memory_order_relaxed)) {
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-            constexpr DWORD kHighResFlag = 0x00000002;
-#else
-            constexpr DWORD kHighResFlag = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
-#endif
-            s_hTimer = CreateWaitableTimerExW(nullptr, nullptr, kHighResFlag, TIMER_MODIFY_STATE | SYNCHRONIZE);
-            if (!s_hTimer) {
-                // Fallback for Windows 10 < 1803: standard waitable timer + dynamic 1 ms multimedia timer period
-                s_hTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-                if (s_hTimer) {
-                    s_hWinmm = LoadLibraryW(L"winmm.dll");
-                    if (s_hWinmm) {
-                        auto beginFn = reinterpret_cast<TimePeriodFn>(
-                            reinterpret_cast<void*>(GetProcAddress(s_hWinmm, "timeBeginPeriod")));
-                        s_timeEndPeriod = reinterpret_cast<TimePeriodFn>(
-                            reinterpret_cast<void*>(GetProcAddress(s_hWinmm, "timeEndPeriod")));
-                        if (beginFn && s_timeEndPeriod && beginFn(1) == 0) {
-                            s_timerPeriodActive = true;
-                        }
-                    }
-                }
-            }
-            s_timerReady.store(true, std::memory_order_release);
-        }
-        return s_hTimer;
-    }
-
-    static void WaitUntil(LONGLONG target) {
-        const HANDLE hTimer = GetOrCreateTimer();
-
-        constexpr double kSpinLeadSeconds = 0.0015;
-        const double remaining = static_cast<double>(target - Now()) / static_cast<double>(Frequency());
-        if (remaining > kSpinLeadSeconds) {
-            LARGE_INTEGER due{};
-            due.QuadPart = -static_cast<LONGLONG>((remaining - kSpinLeadSeconds) * 10000000.0);
-            if (hTimer && SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE)) {
-                WaitForSingleObject(hTimer, INFINITE);
-            } else {
-                Sleep(static_cast<DWORD>((remaining - kSpinLeadSeconds) * 1000.0));
-            }
-        }
-
-        while (Now() < target) {
-            YieldProcessor();
-        }
-    }
-
-    static inline std::mutex s_timerMutex;
-    static inline std::atomic<bool> s_timerReady{ false };
-    static inline HANDLE s_hTimer = nullptr;
-    static inline HMODULE s_hWinmm = nullptr;
-    static inline TimePeriodFn s_timeEndPeriod = nullptr;
-    static inline bool s_timerPeriodActive = false;
-
-    std::atomic<LONGLONG> m_period{ 0 };
-    std::atomic<bool> m_restart{ true };
-    LONGLONG m_next = 0;
-};
-
-HighResFrameLimiter g_mainLimiter;
-HighResFrameLimiter g_cutsceneLimiter;
-HighResFrameLimiter g_minigameLimiter;
-HighResFrameLimiter g_qteLimiter;
-
-std::atomic<bool> g_limitBeforePresent{ false };
-std::atomic<bool> g_qteManualCapActive{ false };
-std::atomic<bool> g_minigameCapActive{ false };
-uint32_t* g_pMinigameCounter = nullptr;
-bool g_prevHotkeyDown = false;
-
-bool g_hasLoggedFpsLimit = false;
-int32_t g_lastLoggedTarget = 0;
-int32_t g_lastLoggedRefresh = 0;
-int32_t g_lastLoggedEffective = -1;
-
 MidHook g_refreshRateHook;
-MidHook g_beforePresentHook;
 MidHook g_minigameHook;
 MidHook g_scriptTimerHook;
-MidHook g_logicalFrameHook;
 MidHook g_followPedAutoCenterHook;
 MidHook g_crouchZHook;
 std::vector<MidHook> g_clockHooks;
@@ -205,156 +58,19 @@ int32_t* g_pDiMouseAxisY = nullptr;
 uint32_t g_lastMouseMoveMs = 0;
 bool g_hasMouseMoved = false;
 
-uint32_t g_logicalFrameCount = 0;
-double g_logicalFrameAcc = 0.0;
-
 // Static constant 0.0f pointed to by patched initial loading screen timer check
 alignas(16) float g_zeroFloat = 0.0f;
 
-int32_t QueryMonitorRefreshHz() {
-    HWND hwnd = GetGameVars().gameHwnd.load(std::memory_order_acquire);
-    if (hwnd) {
-        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        MONITORINFOEXW mi{};
-        mi.cbSize = sizeof(mi);
-        if (mon && GetMonitorInfoW(mon, &mi)) {
-            DEVMODEW dm{};
-            dm.dmSize = sizeof(dm);
-            if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
-                return static_cast<int32_t>(dm.dmDisplayFrequency);
-            }
-        }
-    }
-
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
-        return static_cast<int32_t>(dm.dmDisplayFrequency);
-    }
-    return 0;
-}
-
-void UpdateMainLimiterFromRefresh(int32_t refreshHz) {
-    const int32_t target = Config::Get().targetFPS;
-    float effective = 0.0f;
-
-    if (target > 0) {
-        effective = static_cast<float>(target);
-    } else if (target < 0) {
-        if (refreshHz <= 0) {
-            refreshHz = QueryMonitorRefreshHz();
-        }
-        effective = (refreshHz > 0) ? static_cast<float>(refreshHz + target) : 0.0f;
-        if (effective < 30.0f && refreshHz > 0) {
-            effective = 30.0f;
-        }
-    }
-
-    const int32_t effectiveInt = static_cast<int32_t>(effective);
-    if (g_hasLoggedFpsLimit &&
-        target == g_lastLoggedTarget &&
-        refreshHz == g_lastLoggedRefresh &&
-        effectiveInt == g_lastLoggedEffective) {
-        return;
-    }
-
-    g_hasLoggedFpsLimit = true;
-    g_lastLoggedTarget = target;
-    g_lastLoggedRefresh = refreshHz;
-    g_lastLoggedEffective = effectiveInt;
-
-    g_mainLimiter.SetLimit(effective);
-
-    if (target > 0) {
-        LOG_INFO("Main gameplay FPS limit set to fixed %d FPS.", target);
-    } else if (target < 0) {
-        if (refreshHz > 0) {
-            LOG_INFO("Main gameplay FPS limit synced to monitor (%d Hz %+d = %.0f FPS).", refreshHz, target, effective);
-        } else {
-            LOG_INFO("Main gameplay FPS is UNLOCKED (monitor refresh rate unavailable for TargetFPS=%d).", target);
-        }
-    } else {
-        LOG_INFO("Main gameplay FPS is UNLOCKED (TargetFPS=0).");
-    }
-}
-
-void PollQteHotkey() {
-    const uint32_t vk = Config::Get().qteCapHotkey;
-    if (vk == 0) return;
-
-    HWND fg = GetForegroundWindow();
-    if (!fg) {
-        g_prevHotkeyDown = false;
-        return;
-    }
-    DWORD fgPid = 0;
-    GetWindowThreadProcessId(fg, &fgPid);
-    if (fgPid != GetCurrentProcessId()) {
-        g_prevHotkeyDown = false;
-        return;
-    }
-
-    bool down = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
-    if (down && !g_prevHotkeyDown) {
-        bool nowActive = !g_qteManualCapActive.load(std::memory_order_relaxed);
-        g_qteManualCapActive.store(nowActive, std::memory_order_relaxed);
-        MessageBeep(nowActive ? MB_ICONASTERISK : MB_OK);
-        LOG_INFO("QTE FPS Cap toggled %s (%d FPS).", nowActive ? "ON" : "OFF", Config::Get().qteCapFPS);
-    }
-    g_prevHotkeyDown = down;
-}
-
-void ApplyFramePacing() {
-    PollQteHotkey();
-
-    auto& gv = GetGameVars();
-    const auto& cfg = Config::Get();
-
-    // Never cap loading screens when UnlockLoadingFPS is enabled
-    if (cfg.unlockLoadingFPS && gv.IsLoadingScreenActive()) {
-        return;
-    }
-
-    // Priority 1: Manual QTE cap (e.g. "Out of Commission" helicopter climb)
-    if (g_qteManualCapActive.load(std::memory_order_relaxed)) {
-        g_qteLimiter.Sync();
-        return;
-    }
-
-    // Priority 2: Framerate-sensitive minigames (auto-disables when engine counter returns to 0)
-    if (cfg.minigameFPSLimit > 0 &&
-        g_minigameCapActive.load(std::memory_order_relaxed) &&
-        g_pMinigameCounter && *g_pMinigameCounter > 0) {
-        g_minigameLimiter.Sync();
-        return;
-    }
-
-    // Priority 3: Cutscene cap (eliminates >60 FPS cutscene zoom/camera bugs)
-    if (cfg.cutsceneFPSLimit > 0 && gv.IsCutsceneRunning()) {
-        g_cutsceneLimiter.Sync();
-        return;
-    }
-
-    // Priority 4: Main gameplay cap (no-op if TargetFPS == 0 / unlocked)
-    if (g_mainLimiter.IsActive()) {
-        g_mainLimiter.Sync();
-    }
-}
-
+// Takes the place of the game's own limiter. Frames are paced right before Present; this only steps in when
+// Present could not be hooked.
 void __cdecl FallbackLimitFrame() {
-    if (!g_limitBeforePresent.load(std::memory_order_relaxed)) {
-        ApplyFramePacing();
+    if (!FrameLoop::IsHooked()) {
+        Pacing::OnFrame();
     }
-}
-
-void __cdecl OnBeforePresent(HookContext*, void*) {
-    ApplyFramePacing();
 }
 
 void __cdecl OnSetRefreshRate(HookContext* ctx, void*) {
-    if (!ctx) return;
-    int32_t hz = static_cast<int32_t>(ctx->eax);
-    UpdateMainLimiterFromRefresh(hz);
+    Pacing::SetRefreshRate(static_cast<int32_t>(ctx->eax));
 }
 
 // Replaces vanilla loading-screen frame-sync compare function to uncap in-game loading screens
@@ -376,45 +92,19 @@ bool __cdecl HookedLoadingScreenCompare(uint32_t* a1, uint32_t* a2) {
     return true;
 }
 
-// Track minigame scripts that break at high FPS (pool, bowling, air hockey, arm wrestling, drinking)
-void __cdecl OnSetMinigameInProgress(HookContext* ctx, void*) {
-    if (!ctx || !ctx->eax) return;
+// SET_MINIGAME_IN_PROGRESS(true), EAX = the calling script thread. The pool, bowling, air hockey, arm wrestling,
+// darts and drinking games misbehave at high FPS.
+void __cdecl OnSetMinigameInProgress(HookContext* ctx, void* userData) {
+    static const char* const kMinigames[] = { "pool", "air_hockey", "arm_wrestling", "bowl", "drinking", "darts" };
+    char name[Scripts::kNameSize]{};
+    if (!Scripts::ReadName(ctx->eax, name)) return;
 
-    const auto* threadPtr = reinterpret_cast<const uint8_t*>(ctx->eax);
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(threadPtr, &mbi, sizeof(mbi)) == sizeof(mbi) &&
-        mbi.State == MEM_COMMIT &&
-        (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) &&
-        !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
-        const uintptr_t threadAddr = reinterpret_cast<uintptr_t>(threadPtr);
-        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        const uintptr_t regionEnd = baseAddr + mbi.RegionSize;
-        if (threadAddr < baseAddr || threadAddr >= regionEnd) {
-            return;
-        }
-
-        // Check known GTA IV minigame script names strictly within the remaining committed region
-        static const char* kMinigames[] = {
-            "pool_game", "air_hockey", "arm_wrestling", "tenpinbowl", "drinking", "darts"
-        };
-        const char* scan = reinterpret_cast<const char*>(threadPtr);
-        const size_t maxScan = std::min<size_t>(256, static_cast<size_t>(regionEnd - threadAddr));
-        bool matched = false;
-        for (const char* name : kMinigames) {
-            const size_t len = std::strlen(name);
-            for (size_t off = 0; off + len <= maxScan; ++off) {
-                if (_strnicmp(scan + off, name, len) == 0) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (matched) break;
-        }
-        g_minigameCapActive.store(matched, std::memory_order_relaxed);
-        if (matched) {
-            LOG_DEBUG("Detected framerate-sensitive minigame script; applying %d FPS cap.", Config::Get().minigameFPSLimit);
-        }
+    bool matched = false;
+    for (const char* minigame : kMinigames) {
+        matched = matched || Config::WildcardMatch((std::string("*") + minigame + "*").c_str(), name);
     }
+    Pacing::SetMinigame(matched, static_cast<const uint32_t*>(userData));
+    LOG_DEBUG("Minigame script '%s' started%s.", name, matched ? "; the minigame FPS cap applies" : "");
 }
 
 // ============================================================================
@@ -629,22 +319,8 @@ void __fastcall HookedDecreaseAmountPinnedDown(void* _this, void* edx, float fAm
 } // namespace PedAiFixes
 
 // ============================================================================
-// 30 Hz Logical Frame Counter & High-FPS Camera Turning Fixes
+// High-FPS Camera Fixes
 // ============================================================================
-void __cdecl OnUpdateLogicalFrame(HookContext*, void*) {
-    auto& gv = GetGameVars();
-    if (!gv.pTimeStep) return;
-    const float dt = *gv.pTimeStep;
-    if (!std::isfinite(dt) || dt <= 0.0f || dt > 0.5f) return;
-
-    g_logicalFrameAcc += static_cast<double>(dt);
-    constexpr double kStep30Hz = 1.0 / 30.0;
-    while (g_logicalFrameAcc >= kStep30Hz) {
-        g_logicalFrameAcc -= kStep30Hz;
-        ++g_logicalFrameCount;
-    }
-}
-
 void __cdecl OnFollowPedAutoCenter(HookContext* ctx, void*) {
     if (!ctx) return;
     const int32_t delayMs = Config::Get().cameraAutoCenterDelayMs;
@@ -673,8 +349,9 @@ void __cdecl OnFollowPedAutoCenter(HookContext* ctx, void*) {
 void __cdecl OnCrouchZRate(HookContext* ctx, void*) {
     if (!ctx) return;
     auto& gv = GetGameVars();
-    if (!gv.pTimeStep) return;
-    const float dt = *gv.pTimeStep;
+    const float* step = gv.pCamTimeStep ? gv.pCamTimeStep : gv.pTimeStep;
+    if (!step) return;
+    const float dt = *step;
     float& rate = ctx->xmm2.f32[0];
     if (std::isfinite(dt) && dt > 0.0f && dt < 0.5f && rate > 0.0f && rate < 1.0f) {
         rate = 1.0f - std::pow(1.0f - rate, dt * 30.0f);
@@ -710,23 +387,18 @@ void InstallAiAndTrafficFixes() {
         }
     }
 
-    // 3. 30 Hz logical frame counter in CTimer::Update + cop chase radar blip speed
-    {
+    // 3. Police chase blip: flashes by the frame counter; make it use one that runs at 30 per second
+    if (FrameClock::IsInstalled()) {
         size_t hitCount = 0;
-        uintptr_t logicalSite = Pattern::FindUnique("A1 ? ? ? ? F3 0F 11 05 ? ? ? ? FF 35", 0, &hitCount);
-        if (logicalSite && g_logicalFrameHook.Install(logicalSite, &OnUpdateLogicalFrame, 5)) {
-            LOG_DEBUG("Installed 30 Hz logical frame counter hook at 0x%08X.", static_cast<uint32_t>(logicalSite));
-
-            size_t blipHits = 0;
-            uintptr_t blipSite = Pattern::FindUnique("A1 ? ? ? ? 6B C0 ? 53", 0, &blipHits);
-            if (blipSite) {
-                std::memcpy(g_copBlipOrigBytes, reinterpret_cast<const void*>(blipSite + 1), sizeof(g_copBlipOrigBytes));
-                uint32_t* pLogical = &g_logicalFrameCount;
-                if (Pattern::WriteValue<uint32_t*>(blipSite + 1, pLogical)) {
-                    g_copBlipPatchAddr = blipSite + 1;
-                    LOG_INFO("Fixed cop chase radar blip animation speed at 0x%08X.", static_cast<uint32_t>(blipSite));
-                }
+        uintptr_t blipSite = Pattern::FindUnique("A1 ? ? ? ? 6B C0 ? 53", 0, &hitCount);
+        if (blipSite) {
+            std::memcpy(g_copBlipOrigBytes, reinterpret_cast<const void*>(blipSite + 1), sizeof(g_copBlipOrigBytes));
+            if (Pattern::WriteValue<uint32_t*>(blipSite + 1, FrameClock::LogicalFrameCount())) {
+                g_copBlipPatchAddr = blipSite + 1;
+                LOG_INFO("Fixed cop chase radar blip animation speed at 0x%08X.", static_cast<uint32_t>(blipSite));
             }
+        } else {
+            LOG_WARN("Cop chase radar blip pattern not matched uniquely (hits=%zu).", hitCount);
         }
     }
 }
@@ -891,12 +563,10 @@ void InstallPhysicsFix() {
 
 void InstallFramerateUnlockPatches() {
     const auto& cfg = Config::Get();
-    auto& gv = GetGameVars();
+    if (cfg.companion) return; // FusionFix patches the same code
 
-    g_cutsceneLimiter.SetLimit(static_cast<float>(cfg.cutsceneFPSLimit));
-    g_minigameLimiter.SetLimit(static_cast<float>(cfg.minigameFPSLimit));
-    g_qteLimiter.SetLimit(static_cast<float>(cfg.qteCapFPS));
-    UpdateMainLimiterFromRefresh(gv.pActiveRefreshRate ? *gv.pActiveRefreshRate : 0);
+    Pacing::SetRefreshRate(GetGameVars().pActiveRefreshRate ? *GetGameVars().pActiveRefreshRate : 0);
+    FrameClock::Install();
 
     // 1. Track display refresh rate changes (for negative refresh-relative TargetFPS values)
     //    Instruction at +0: `A3 xx xx xx xx` (mov [imm32], eax -> 5 bytes)
@@ -933,26 +603,7 @@ void InstallFramerateUnlockPatches() {
         }
     }
 
-    // 3. Hook right before SwapChain::Present for jitter-free frame pacing & cutscene/QTE limiting
-    //    Instruction at +0: `A1 xx xx xx xx` (mov eax, [imm32] -> 5 bytes)
-    {
-        size_t hitCount = 0;
-        uintptr_t presentSite = Pattern::FindUnique(
-            "A1 ? ? ? ? 6A 01 8B 08 6A 00 6A 00 6A 00 6A 00 50 FF 51 0C 3D 1C 02 76 88 75", 0, &hitCount);
-        if (presentSite) {
-            if (g_beforePresentHook.Install(presentSite, &OnBeforePresent, 5)) {
-                g_limitBeforePresent.store(true, std::memory_order_relaxed);
-                LOG_INFO("Installed pre-Present high-resolution frame pacer at 0x%08X.",
-                         static_cast<uint32_t>(presentSite));
-            }
-        } else if (hitCount > 1) {
-            LOG_WARN("Pre-Present hook pattern matched %zu locations; using fallback limiter site.", hitCount);
-        } else {
-            LOG_WARN("Pre-Present hook pattern not found; using fallback limiter site.");
-        }
-    }
-
-    // 4. Unlock loading screen FPS caps (initial boot load + in-game save loads)
+    // 3. Unlock loading screen FPS caps (initial boot load + in-game save loads)
     if (cfg.unlockLoadingFPS) {
         size_t hitCount = 0;
         uintptr_t ingameLoadCmp = Pattern::FindUnique("8B 4C 24 04 8B 54 24 08 8B 41 08", 0, &hitCount);
@@ -984,17 +635,17 @@ void InstallFramerateUnlockPatches() {
         }
     }
 
-    // 5. Hook SET_MINIGAME_IN_PROGRESS to auto-cap high-FPS-broken minigames
+    // 4. Hook SET_MINIGAME_IN_PROGRESS to auto-cap high-FPS-broken minigames
     //    Instruction at +7: `FF 05 xx xx xx xx` (inc dword ptr [g_minigameCounter] -> 6 bytes)
-    if (cfg.minigameFPSLimit > 0) {
+    {
         size_t hitCount = 0;
         uintptr_t minigameSite = Pattern::FindUnique("C6 80 ? ? ? ? 00 FF 05 ? ? ? ? C3", 7, &hitCount);
         if (minigameSite) {
-            g_pMinigameCounter = Pattern::ReadValue<uint32_t*>(minigameSite + 2);
-            if (g_minigameHook.Install(minigameSite, &OnSetMinigameInProgress, 6)) {
+            auto* counter = Pattern::ReadValue<uint32_t*>(minigameSite + 2);
+            if (g_minigameHook.Install(minigameSite, &OnSetMinigameInProgress, 6, counter)) {
                 LOG_INFO("Hooked SET_MINIGAME_IN_PROGRESS at 0x%08X (counter=0x%08X).",
                          static_cast<uint32_t>(minigameSite),
-                         static_cast<uint32_t>(reinterpret_cast<uintptr_t>(g_pMinigameCounter)));
+                         static_cast<uint32_t>(reinterpret_cast<uintptr_t>(counter)));
             }
         } else if (hitCount > 1) {
             LOG_WARN("SET_MINIGAME_IN_PROGRESS matched %zu locations; skipping hook.", hitCount);
@@ -1003,22 +654,22 @@ void InstallFramerateUnlockPatches() {
         }
     }
 
-    // 6. Fractional millisecond clock carry (fixes infinite loading screens at unlocked FPS)
+    // 5. Fractional millisecond clock carry (fixes infinite loading screens at unlocked FPS)
     if (cfg.fixMillisecondClocks) {
         InstallMillisecondClockFixes();
     }
 
-    // 7. High-FPS physics sub-step stabilization
+    // 6. High-FPS physics sub-step stabilization
     if (cfg.fixHighFPSPhysics) {
         InstallPhysicsFix();
     }
 
-    // 8. High-FPS AI navigation (traffic jams), police pinned-down decay & cop radar blip fixes
+    // 7. High-FPS AI navigation (traffic jams), police pinned-down decay & cop radar blip fixes
     if (cfg.fixAiAndTrafficHighFPS) {
         InstallAiAndTrafficFixes();
     }
 
-    // 9. High-FPS on-foot running camera auto-center & vehicle camera fixes
+    // 8. High-FPS on-foot running camera auto-center & vehicle camera fixes
     if (cfg.fixCameraHighFPS) {
         InstallCameraFixes();
     }
@@ -1027,7 +678,6 @@ void InstallFramerateUnlockPatches() {
 void RemoveFramerateUnlockPatches() {
     g_crouchZHook.Remove();
     g_followPedAutoCenterHook.Remove();
-    g_logicalFrameHook.Remove();
     g_decreasePinnedDownHook.Remove();
     g_processStaticCounterHook.Remove();
     g_physicsUpdateHook.Remove();
@@ -1037,7 +687,6 @@ void RemoveFramerateUnlockPatches() {
     }
     g_clockHooks.clear();
     g_minigameHook.Remove();
-    g_beforePresentHook.Remove();
     g_refreshRateHook.Remove();
 
     if (g_copBlipPatchAddr) {
@@ -1065,26 +714,15 @@ void RemoveFramerateUnlockPatches() {
         g_vanillaLimiterPatchAddr = 0;
     }
 
-    g_limitBeforePresent.store(false, std::memory_order_relaxed);
-    g_qteManualCapActive.store(false, std::memory_order_relaxed);
-    g_minigameCapActive.store(false, std::memory_order_relaxed);
-    g_pMinigameCounter = nullptr;
-    g_prevHotkeyDown = false;
     g_pDiMouseAxisX = nullptr;
     g_pDiMouseAxisY = nullptr;
     g_lastMouseMoveMs = 0;
     g_hasMouseMoved = false;
-    g_logicalFrameCount = 0;
-    g_logicalFrameAcc = 0.0;
-
-    g_hasLoggedFpsLimit = false;
-    g_lastLoggedTarget = 0;
-    g_lastLoggedRefresh = 0;
-    g_lastLoggedEffective = -1;
 
     PedAiFixes::Reset();
     MillisecondCarry::Reset();
-    HighResFrameLimiter::ShutdownTimers();
+    FrameClock::Remove();
+    Pacing::Reset();
 }
 
 } // namespace ModernUnlock
